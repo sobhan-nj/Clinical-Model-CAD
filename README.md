@@ -1,103 +1,72 @@
-# Traceable CAD System: Clinical Approach to Nocturnal Panic Attack
+# Traceable Clinical CAD Engine (OpenRouter LLM + POMDP + KB RAG)
 
-An evidence-based Computer-Aided Diagnosis (CAD) system designed for clinical diagnostic challenges. It evaluates real-world clinical cases of young adults (e.g., 30-year-old female) presenting with nocturnal paroxysms, presyncope, and acute anxiety/dyspnea.
-
----
-
-## 🎯 Evaluation Metric Compliance
-This system is architected to achieve maximum scores on the evaluation rubric:
-1. **Diagnosis & Differential (-2 to +2 Points)**:
-   - Primary diagnosis with ICD-10 code (`F41.0`).
-   - Bayesian posterior probability ranking for top organic vs. psychiatric mimics.
-   - Full evidence traceability: every claim is mapped to cited guidelines (DSM-5-TR, ACC/AHA, Endocrine Society, GINA).
-2. **Next Steps & Clinical Decision Tree (10 Points)**:
-   - **Step-by-Step Conditional Algorithm**: *"First I do X; if positive, I do Y; if negative, I do Z..."*
-   - **Patient Red Flag Warnings & Safety Netting**: Clear instructions for the patient regarding life-threatening symptoms and emergency contacts.
-   - **Penalty Avoidance**: Explicit documentation of inappropriate/unnecessary interventions avoided (e.g., routine brain MRI, unnecessary cardiac catheterization, broad-spectrum antibiotics for stress leukocytosis).
-3. **Interactive Budget Enforcement**:
-   - Allows **up to 5 clinical questions**, OR
-   - **1 question + 1 full blood test** (CBC diff, Iron profile, LFT, RFT).
-   - Active **Noise Filtering Engine** identifying artificial lab artifacts introduced by evaluators.
+An evidence-based, traceable Computer-Aided Diagnosis (CAD) engine built for clinical diagnostic evaluation (30-year-old female nocturnal panic & organic mimic differential cases), running on **Claude 3.5 Haiku** or **Gemma 4-31B / 2-27B** via **OpenRouter** with a strict **5-action sequential budget** and **$3.00 USD spending cap**.
 
 ---
 
-## 🏗️ System Architecture
+## Architecture
 
-```mermaid
-flowchart TD
-    A["Patient Vignette (30yo F, Nocturnal Waking, Presyncope, Doom)"] --> B["CAD Core Controller"]
-    B --> C{"Mode Selection"}
-    C -->|"Mode 1"| D["5-Turn Question Budget Manager"]
-    C -->|"Mode 2"| E["1 Question + Blood Test (CBC, Iron, LFT, RFT)"]
-    
-    D --> F["Interactive Patient Dialogue (Persian & English)"]
-    E --> G["Synthetic Lab Noise Filter Engine"]
-    
-    F --> H["Bayesian Differential Inference"]
-    G --> H
-    
-    H --> I["Traceable Evidence Mapper"]
-    I --> J["Guideline Registry (ACC/AHA, DSM-5-TR, Endocrine Society)"]
-    
-    J --> K["Final Traceable CAD Report"]
-    K --> L["1. Primary Diagnosis & ICD-10"]
-    K --> M["2. Ranked Differential Matrix (-2 to +2 pts)"]
-    K --> N["3. 10-Point Conditional Decision Tree (10 pts)"]
-    K --> O["4. Patient Red Flag Safety Netting"]
-    K --> P["5. Explicitly Avoided Over-Investigations"]
-```
+- **Pure LLM + Guideline RAG Sequential Planner ([cad_engine/engine.py](file:///c:/project/safavi%20game/cad_engine/engine.py)):**
+  - When connected to OpenRouter (Haiku/Gemma), the LLM dynamically generates every question or specific exam/test request and its sequence from the dialogue + retrieved sections of [CLINICAL_GUIDELINES_KB.md](file:///c:/project/safavi%20game/CLINICAL_GUIDELINES_KB.md)—no rigid canned question scripts.
+  - Every question displays its clinical rationale inline: `<Question> (Reason: <clinical rationale>)`.
+- **Unified 5-Action Adaptive Budget:**
+  - Enforces up to **5 total sequential actions** (`5` questions, `4` questions + `1` test, `3` questions + `2` tests, etc.).
+- **Belief-Guided + BM25 Hybrid KB Retriever ([cad_engine/kb_retriever.py](file:///c:/project/safavi%20game/cad_engine/kb_retriever.py)):**
+  - Indexes [CLINICAL_GUIDELINES_KB.md](file:///c:/project/safavi%20game/CLINICAL_GUIDELINES_KB.md) (and any `.md` files in `knowledge_base/`) covering DSM-5-TR, NICE CG113, 2015 ACC/AHA/HRS SVT, 2017 ACC/AHA/HRS Syncope/Presyncope, 2014 Endocrine Society Pheochromocytoma, 2009 Endocrine Society Hypoglycemia, 2016 ATA Hyperthyroidism, ESC PE (Wells/PERC), GINA 2023 Asthma, sleep/epilepsy mimics, SCAD/POTS/MVP/tox, and lab noise physiology.
+- **OpenRouter Adapter & Cost Tracker ([cad_engine/llm_client.py](file:///c:/project/safavi%20game/cad_engine/llm_client.py)):**
+  - First-class OpenRouter support (`anthropic/claude-3.5-haiku` default, plus `google/gemma-4-31b-it` / `google/gemma-2-27b-it` with automatic system-prompt folding for Gemma endpoints), direct Anthropic fallback, retry on `429`/`5xx`, and hard `$3.00` cutoff tracking.
+- **Synthetic Lab Noise Filter:**
+  - Automatically identifies physiological stress demargination (`WBC 10,000–14,500 /mcL` or `10.0–14.5 x10^3/mcL`), baseline `Ferritin 12–28 ng/mL`, isolated `ALT 33–50 U/L`, hyperventilation alkalosis (`pH 7.45–7.52`), and transient adrenergic `K+ 3.1–3.4 mEq/L`, while flagging true pathologic signals (`TSH < 0.1`, `Glucose < 55`, `D-dimer >= 500`, `BP >= 180/110`, `SVT/WPW ECG`).
 
 ---
 
-## 🚀 Quick Start
+## Quick Start
 
-### 1. Interactive CLI Mode (Direct Conversation with Amir / Evaluator)
-Run the interactive terminal app where Amir can answer as the mock patient:
+Install the single dependency (`pydantic`):
 ```bash
-python main.py
+pip install pydantic
 ```
-- Step 1: Select Mode (`1` for 5 questions, `2` for 1 question + labs).
-- Step 2: Read the physician's prompt in Persian or English.
-- Step 3: Enter the patient's reply.
-- Step 4: System generates and prints the full Traceable CAD Report and saves `final_cad_report.json`.
 
-### 2. REST API Mode
-Start the lightweight zero-dependency HTTP server:
+### 1. Terminal CLI (Recommended)
+```bash
+python run.py
+```
+- Choose **`1`** for **Claude 3.5 Haiku via OpenRouter** (or `2` for Gemma, `3` for Direct Anthropic, `4` for No-Key Rule-Based Test Fallback).
+- Paste your OpenRouter key (`sk-or-...`) or set `OPENROUTER_API_KEY` in `.env` (see `.env.example`).
+- Press Enter for hardcoded Case 1, or paste a custom Case 2/3 presentation.
+- Outputs `final_cad_report.md`, `final_cad_report.json`, and a timestamped archive in `reports/`.
+
+### 2. Local Web Dashboard
 ```bash
 python api.py
 ```
-- Server runs on `http://localhost:8000`.
-- Endpoints:
-  - `GET /question`: Fetch recommended question and current budget.
-  - `POST /reply`: Submit patient's response `{"reply": "..."}`.
-  - `POST /lab`: Submit blood test panel `{"labs": {"WBC": 11500, "Ferritin": 20, "ALT": 40}}`.
-  - `GET /report`: Retrieve full Traceable CAD JSON Report.
-  - `POST /reset`: Reset session `{"mode": "QUESTIONS_5"}`.
+Open **`http://localhost:8000/`** in your browser to configure your OpenRouter API key, switch cases, run the 5-step interview, submit lab/exam panels, watch live Bayesian belief bars and RAG citations update, and download the final Markdown report.
 
-### 3. LLM Model Configuration (Gemma / Haiku)
-The system supports Gemma 4-31B / Gemma-2-27B and Claude Haiku, and includes a **deterministic expert rules fallback** that runs without cloud API keys:
-```bash
-cp .env.example .env
-# Set LLM_PROVIDER=gemma or LLM_PROVIDER=anthropic
+---
+
+## Repository Layout
+
+```text
+├── run.py                      # Primary Terminal CLI (OpenRouter Haiku/Gemma + 5-action interview)
+├── api.py                      # Localhost Web UI & REST API (http://localhost:8000/)
+├── main.py                     # Secondary CLI entrypoint (delegates to run.py)
+├── CLINICAL_GUIDELINES_KB.md   # Single-source-of-truth clinical guidelines & lab noise KB
+├── requirements.txt            # Minimal dependency (pydantic>=2.0.0)
+├── .env.example                # OpenRouter / Haiku environment template
+├── cad_engine/
+│   ├── engine.py               # Pure LLM + POMDP + KB RAG Clinical World Engine
+│   ├── kb_retriever.py         # Zero-dependency Belief-Guided + BM25 Hybrid Retriever
+│   ├── llm_client.py           # OpenRouter (Haiku/Gemma) & Anthropic adapter + $3.00 CostTracker
+│   ├── protocols.py            # Case presets, likelihood ratios, fallback actions & decision trees
+│   └── models.py               # Pydantic v2 schemas
+├── tests/
+│   └── test_cad_engine.py      # 12 automated self-play, mocked OpenRouter, CLI & Web UI tests
+└── docs/                       # Historical v1 design notes & competition transcripts
 ```
 
 ---
 
-## 📚 Guideline Traceability Table
-
-| Condition | Guideline & Issuing Body | Level of Evidence | Clinical Rule Enforced |
-| :--- | :--- | :--- | :--- |
-| **Nocturnal Panic Attack** | APA DSM-5-TR (2022) / APA Practice Guideline | Class I / Standard | Waking from non-REM sleep; somatic surge peaking <10 min; exclusion of organic causes. |
-| **Paroxysmal SVT** | 2015 ACC/AHA/HRS SVT Guideline | Class I, Level B-R | Abrupt on/off palpitations; initial vagal maneuvers $\rightarrow$ IV Adenosine 6mg rapid push. |
-| **Pheochromocytoma** | Endocrine Society Guideline (2014) | Class I, Moderate | Episodic headache + diaphoresis + tachycardia; alpha-blockade before beta-blockers. |
-| **Presyncope / Dizziness** | 2017 ACC/AHA/HRS Syncope Guideline | Class I, Level B-NR | Differentiating hyperventilation cerebral vasoconstriction from arrhythmic hypoperfusion. |
-| **Nocturnal Asthma** | GINA Global Strategy (2023) | Level A | Circadian dip in peak expiratory flow; reversibility with beta-2 agonists. |
-
----
-
-## 🛡️ Synthetic Lab Noise Filter
-
-When laboratory blood tests are provided, the system filters common artifacts:
-1. **WBC 10,000–14,000 /mcL**: Classified as *stress demargination* secondary to endogenous epinephrine surge during acute panic. Antibiotics and sepsis workup are explicitly avoided.
-2. **Ferritin 15–25 ng/mL**: Chronic baseline iron store in young females; not an etiology for acute nocturnal paroxysms with impending doom.
-3. **Mild Transaminase elevation (ALT 35–45 U/L)**: Incidental finding; unnecessary abdominal imaging avoided.
+## Running Automated Tests
+```bash
+python -m unittest discover -s tests -v
+```
