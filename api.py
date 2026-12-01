@@ -43,6 +43,7 @@ CAD_ENGINE = ClinicalWorldEngine(
     budget_mode="ADAPTIVE_5",
     llm_client=SESSION_CLIENT,
     kb_retriever=SHARED_KB,
+    require_live_llm=True,
 )
 
 
@@ -128,8 +129,8 @@ HTML_DASHBOARD = """<!DOCTYPE html>
         <h2>1. Model, OpenRouter API Key &amp; Case Setup (Max 5 Sequential Actions)</h2>
         <div class="setup-grid">
             <div>
-                <label>OpenRouter / Anthropic API Key</label>
-                <input type="password" id="api-key" placeholder="sk-or-v1-... (blank = rule-based fallback)">
+                <label>OpenRouter / Anthropic API Key (Required)</label>
+                <input type="password" id="api-key" placeholder="sk-or-v1-... (paste your OpenRouter API key)">
             </div>
             <div>
                 <label>LLM Model (Default: Claude 3.5 Haiku via OpenRouter)</label>
@@ -138,7 +139,6 @@ HTML_DASHBOARD = """<!DOCTYPE html>
                     <option value="openrouter|google/gemma-4-31b-it">Gemma 4-31B (OpenRouter)</option>
                     <option value="openrouter|google/gemma-2-27b-it">Gemma 2-27B (OpenRouter)</option>
                     <option value="anthropic|claude-3-5-haiku-20241022">Claude 3.5 Haiku (Direct Anthropic)</option>
-                    <option value="fallback|rule-fallback">No-Key Rule-Based Fallback (Not LLM)</option>
                 </select>
             </div>
             <div>
@@ -329,18 +329,30 @@ HTML_DASHBOARD = """<!DOCTYPE html>
             const res = await fetch('/question');
             const data = await res.json();
             await refreshStatus();
+            if (!res.ok) {
+                const errBox = document.getElementById('error-banner');
+                errBox.style.display = 'block';
+                errBox.innerText = data.error || 'LLM API call failed.';
+                document.getElementById('send-btn').disabled = true;
+                return;
+            }
+            if (data.requires_api_key) {
+                const chat = document.getElementById('chat');
+                chat.innerHTML += `<div class="msg msg-system"><b>API Key Required:</b> Enter your OpenRouter API key (for Claude 3.5 Haiku or Gemma) above and click <b>Apply &amp; Start Session</b> to begin.</div>`;
+                document.getElementById('send-btn').disabled = true;
+                return;
+            }
             if (data.concluded || !data.turn) {
                 document.getElementById('send-btn').disabled = true;
                 await finishAndReport();
                 return;
             }
             appendDoctorTurn(data.turn);
-        } finally {
             if (document.getElementById('report-card').style.display === 'none') {
                 setBusy(false);
-            } else {
-                document.getElementById('busy-badge').style.display = 'none';
             }
+        } finally {
+            document.getElementById('busy-badge').style.display = 'none';
         }
     }
 
@@ -594,8 +606,21 @@ class CADRequestHandler(BaseHTTPRequestHandler):
             elif self.path == "/status":
                 self._send(200, _status_payload())
             elif self.path == "/question":
-                turn = CAD_ENGINE.get_next_action()
+                if CAD_ENGINE.require_live_llm and not SESSION_CLIENT.is_live:
+                    self._send(200, {
+                        "requires_api_key": True,
+                        "concluded": False,
+                        "remaining_actions": CAD_ENGINE.remaining_actions,
+                        "turn": None,
+                    })
+                    return
+                try:
+                    turn = CAD_ENGINE.get_next_action()
+                except RuntimeError as e:
+                    self._send(502, {"error": str(e), "concluded": False, "turn": None})
+                    return
                 self._send(200, {
+                    "requires_api_key": False,
                     "concluded": CAD_ENGINE.concluded or turn is None,
                     "remaining_actions": CAD_ENGINE.remaining_actions,
                     "last_llm_error": CAD_ENGINE.last_llm_error,
@@ -656,10 +681,14 @@ class CADRequestHandler(BaseHTTPRequestHandler):
                     budget_mode=budget_mode,
                     llm_client=SESSION_CLIENT,
                     kb_retriever=SHARED_KB,
+                    require_live_llm=not bool(payload.get("allow_offline_test")),
                 )
                 self._send(200, _status_payload())
 
             elif self.path == "/reply":
+                if CAD_ENGINE.require_live_llm and not SESSION_CLIENT.is_live:
+                    self._send(400, {"error": "API key required: enter your OpenRouter or Anthropic API key first."})
+                    return
                 reply = str(payload.get("reply", "")).strip()
                 if not reply:
                     self._send(400, {"error": "Missing 'reply' field"})
@@ -668,6 +697,9 @@ class CADRequestHandler(BaseHTTPRequestHandler):
                     turn = CAD_ENGINE.submit_reply(reply, lab_values=payload.get("labs"))
                 except ValueError as e:
                     self._send(400, {"error": str(e), "concluded": True})
+                    return
+                except RuntimeError as e:
+                    self._send(502, {"error": str(e)})
                     return
                 self._send(200, {
                     "turn": turn.model_dump(),
@@ -678,6 +710,9 @@ class CADRequestHandler(BaseHTTPRequestHandler):
                 })
 
             elif self.path == "/lab":
+                if CAD_ENGINE.require_live_llm and not SESSION_CLIENT.is_live:
+                    self._send(400, {"error": "API key required: enter your OpenRouter or Anthropic API key first."})
+                    return
                 labs = payload.get("labs", {})
                 notes = str(payload.get("notes", ""))
                 if not isinstance(labs, dict):
@@ -687,6 +722,9 @@ class CADRequestHandler(BaseHTTPRequestHandler):
                     turn = CAD_ENGINE.submit_labs(labs, summary_note=notes)
                 except ValueError as e:
                     self._send(400, {"error": str(e), "concluded": True})
+                    return
+                except RuntimeError as e:
+                    self._send(502, {"error": str(e)})
                     return
                 self._send(200, {
                     "turn": turn.model_dump(),

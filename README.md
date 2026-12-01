@@ -31,7 +31,7 @@ pip install pydantic
 ```bash
 python run.py
 ```
-- Choose **`1`** for **Claude 3.5 Haiku via OpenRouter** (or `2` for Gemma, `3` for Direct Anthropic, `4` for No-Key Rule-Based Test Fallback).
+- Choose **`1`** for **Claude 3.5 Haiku via OpenRouter** (or `2` for Gemma via OpenRouter, `3` for Direct Anthropic). An API key is required.
 - Paste your OpenRouter key (`sk-or-...`) or set `OPENROUTER_API_KEY` in `.env` (see `.env.example`).
 - Press Enter for hardcoded Case 1, or paste a custom Case 2/3 presentation.
 - Outputs `final_cad_report.md`, `final_cad_report.json`, and a timestamped archive in `reports/`.

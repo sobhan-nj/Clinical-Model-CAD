@@ -18,6 +18,7 @@ from cad_engine.models import (
     BudgetMode,
     CADFinalReport,
     ClinicalObservation,
+    DecisionBranch,
     DifferentialEntry,
     KBChunk,
     NoiseArtifact,
@@ -63,6 +64,7 @@ class ClinicalWorldEngine:
         budget_mode: BudgetMode = "ADAPTIVE_5",
         llm_client: Optional[LLMClient] = None,
         kb_retriever: Optional[KBRetriever] = None,
+        require_live_llm: bool = False,
     ):
         preset = CASE_PRESETS.get(case_id, CASE_PRESETS["CASE_1"])
         self.case_id = preset.case_id if not custom_presentation else "CUSTOM_CASE"
@@ -71,6 +73,7 @@ class ClinicalWorldEngine:
         self.budget_mode: BudgetMode = budget_mode
         self.llm = llm_client or LLMClient(provider="fallback")
         self.kb = kb_retriever or KBRetriever()
+        self.require_live_llm: bool = require_live_llm
 
         self.beliefs: Dict[str, float] = _normalize({k: c.prior for k, c in CONDITIONS.items()})
         self.observations: Dict[str, ClinicalObservation] = {}
@@ -83,6 +86,7 @@ class ClinicalWorldEngine:
         self.raw_labs: Dict[str, Any] = {}
         self.noise_artifacts: Dict[str, NoiseArtifact] = {}
         self.labs_submitted: bool = False
+        self.meaningful_clinical_replies: int = 0
         self.concluded: bool = False
         self.last_llm_error: Optional[str] = None
 
@@ -271,6 +275,9 @@ class ClinicalWorldEngine:
         )
 
         # LIVE LLM PATH: LLM dynamically generates the question/test and its sequence from KB + dialogue (no hardcoded script!)
+        if self.require_live_llm and not self.llm.is_live:
+            raise RuntimeError("Live LLM API key is required. Configure OpenRouter (Haiku/Gemma) or Anthropic API key first.")
+
         if self.llm.is_live and not self.llm.tracker.budget_exhausted():
             planned = self._llm_plan_next_action(kb_chunks)
             if planned and planned.get("ready_to_conclude") is True and self.actions_taken >= 3:
@@ -312,6 +319,8 @@ class ClinicalWorldEngine:
                     guideline_refs=refs,
                     belief_snapshot={k: round(v, 3) for k, v in self.beliefs.items()},
                 )
+            if self.require_live_llm:
+                raise RuntimeError(self.last_llm_error or "Live LLM failed to generate next question.")
 
         # NO-KEY RULE-BASED FALLBACK PATH (used only when no API key is provided)
         candidates = self._candidate_actions()
@@ -366,21 +375,22 @@ class ClinicalWorldEngine:
             "You are an autonomous Clinical Computer-Aided Diagnosis (CAD) Consultant operating within a strict 5-action budget "
             "(up to 5 total sequential actions: any mix of focused Questions and specific Exam/Test requests, e.g. 5Q, 4Q+1T, 3Q+2T). "
             "Do NOT follow a rigid canned script; dynamically decide the single highest-yield next Question OR specific Exam/Test based on the patient's presentation, "
-            "prior answers, and the retrieved clinical guidelines in the Knowledge Base.\n"
+            "the patient's ACTUAL replies so far, and the retrieved clinical guidelines in the Knowledge Base.\n"
             "Output ONLY a single valid JSON object (no markdown commentary outside JSON) with keys:\n"
             '{"action_kind":"QUESTION","question_en":"<one focused English question or specific test request>","reason":"<1-sentence rationale>","guideline_citation":"<exact KB guideline>","ready_to_conclude":false}\n'
             "Rules:\n"
+            "- Carefully evaluate the patient's previous reply. If it was gibberish, nonsensical, or did not answer your question, explicitly note that it was unclear and re-ask/clarify what clinical detail is needed.\n"
             "- Ask ONLY ONE focused question or request ONE specific test/exam panel per turn.\n"
-            "- Set ready_to_conclude=true ONLY if actions_taken >= 3 AND all major organic mimics are adequately resolved.\n"
+            "- Set ready_to_conclude=true ONLY if actions_taken >= 3 AND you have gathered real clinical answers resolving major organic mimics.\n"
             "- Never repeat information the patient has already given.\n"
             "- Avoid ordering unnecessary/low-yield tests unless clinically justified by the guidelines."
         )
+        obs_block = obs_str if self.observations else "None yet (no confirmed clinical findings from replies yet)."
         user_prompt = (
             f"CASE PRESENTATION:\n{self.patient_presentation}\n\n"
             f"BUDGET STATUS: Action {self.actions_taken + 1} of {self.max_actions} "
             f"(Questions used: {self.questions_used}, Specific Tests used: {self.tests_used}, Remaining including this turn: {self.remaining_actions})\n\n"
-            f"ADVISORY DIFFERENTIAL POSTERIORS:\n{beliefs_str}\n\n"
-            f"EXTRACTED OBSERVATIONS:\n{obs_str}\n\n"
+            f"CONFIRMED CLINICAL OBSERVATIONS:\n{obs_block}\n\n"
             f"LAB NOISE ALREADY FILTERED:\n{noise_str}\n\n"
             f"DIALOGUE & RESULTS SO FAR:\n{history_str}\n\n"
             f"RETRIEVED CLINICAL GUIDELINES (KB):\n{kb_text}\n\n"
@@ -417,8 +427,9 @@ class ClinicalWorldEngine:
         inline_labs: Dict[str, Any] = {}
 
         # 1. Try LLM Semantic Extractor first if live key is active
+        llm_meaningful: Optional[bool] = None
         if self.llm.is_live and not self.llm.tracker.budget_exhausted():
-            llm_obs, llm_labs = self._llm_extract_observations(patient_reply, turn_idx)
+            llm_obs, llm_labs, llm_meaningful = self._llm_extract_observations(patient_reply, turn_idx)
             extracted.extend(llm_obs)
             inline_labs.update(llm_labs)
 
@@ -441,6 +452,9 @@ class ClinicalWorldEngine:
             merged_labs.update(lab_values)
         if merged_labs:
             self._process_labs_internal(merged_labs, turn_idx)
+
+        if llm_meaningful is True or extracted or merged_labs:
+            self.meaningful_clinical_replies += 1
 
         turn_rec = TurnRecord(
             turn_index=turn_idx,
@@ -488,14 +502,16 @@ class ClinicalWorldEngine:
         self,
         reply: str,
         turn_idx: int,
-    ) -> Tuple[List[ClinicalObservation], Dict[str, Any]]:
+    ) -> Tuple[List[ClinicalObservation], Dict[str, Any], Optional[bool]]:
         feature_menu = "\n".join(
             f"- {fid}: {spec.label}" for fid, spec in OBSERVATION_SPECS.items()
         )
         sys_prompt = (
-            "You are a precision clinical NLP sensor. Extract ONLY observations explicitly affirmed or denied in the patient's reply. "
+            "You are a precision clinical NLP sensor. Evaluate whether the patient's reply provides meaningful clinical information "
+            "(set is_meaningful_clinical_reply=false if gibberish, nonsensical, e.g. 'sfoidsfijso', or non-responsive). "
+            "Extract ONLY observations explicitly affirmed or denied in the patient's reply. "
             "Respect negations strictly ('no headache' -> ABSENT). Output ONLY JSON: "
-            '{"observations": [{"feature_id": "...", "polarity": "PRESENT|ABSENT|UNCERTAIN", "excerpt": "..."}], "labs": {...}}.'
+            '{"is_meaningful_clinical_reply": true, "observations": [{"feature_id": "...", "polarity": "PRESENT|ABSENT|UNCERTAIN", "excerpt": "..."}], "labs": {...}}.'
         )
         user_prompt = (
             f"QUESTION ASKED: {self.pending_question_en}\n"
@@ -509,9 +525,13 @@ class ClinicalWorldEngine:
                 self.last_llm_error = self.llm.last_error
         except Exception as e:
             self.last_llm_error = str(e)
-            return [], {}
+            return [], {}, None
         if not data:
-            return [], {}
+            return [], {}, None
+
+        meaningful = data.get("is_meaningful_clinical_reply")
+        if not isinstance(meaningful, bool):
+            meaningful = None
 
         results: List[ClinicalObservation] = []
         for item in data.get("observations", []):
@@ -529,7 +549,7 @@ class ClinicalWorldEngine:
                     )
                 )
         labs = data.get("labs") if isinstance(data.get("labs"), dict) else {}
-        return results, labs
+        return results, labs, meaningful
 
     @staticmethod
     def _clause_is_negated(clause: str) -> bool:
@@ -915,8 +935,45 @@ class ClinicalWorldEngine:
         confidence = round(top_prob, 4)
         llm_notes: Optional[str] = None
 
+        # Epistemic integrity check: if zero meaningful clinical answers or labs were gathered,
+        # never blindly declare a definitive diagnosis from baseline priors.
+        no_evidence = (len(self.observations) == 0 and self.meaningful_clinical_replies == 0 and not self.labs_submitted)
+        if no_evidence and not self.llm.is_live:
+            return CADFinalReport(
+                case_id=self.case_id,
+                case_title=self.case_title,
+                patient_presentation=self.patient_presentation,
+                primary_diagnosis="Inconclusive — Insufficient Clinical Evidence",
+                primary_condition_key="INCONCLUSIVE",
+                icd10_code="R69 (Deferred)",
+                confidence=0.0,
+                primary_rationale=[
+                    "No valid clinical symptoms, negations, exam findings, or lab results were provided during the interview.",
+                    "Per DSM-5-TR and 2017 ACC/AHA/HRS Syncope guidelines, a definitive diagnosis cannot be assigned without clinical history and organic mimic screening.",
+                ],
+                differential_diagnoses=diff_entries,
+                traceable_observations=[],
+                filtered_lab_noise=[],
+                next_steps_decision_tree=[
+                    DecisionBranch(
+                        step_number=1,
+                        step_title="Obtain Mandatory Initial Clinical Evaluation",
+                        action="Collect structured symptom history, orthostatic vital signs, and resting 12-lead ECG.",
+                        condition_if_positive="If patient supplies valid clinical features or ECG/lab abnormalities",
+                        action_if_positive="Re-run diagnostic evaluation targeting the revealed cardiac, endocrine, pulmonary, or psychiatric pathway.",
+                        condition_if_negative="If patient remains unable to provide history",
+                        action_if_negative="Defer definitive psychiatric labeling and perform direct clinician assessment + basic screening (ECG, TSH, Glucose).",
+                        guideline_basis="2017 ACC/AHA/HRS Syncope Guideline + APA DSM-5-TR Exclusion Criterion C",
+                    )
+                ],
+                patient_safety_net=safety_net,
+                unnecessary_actions_avoided=avoided,
+                retrieved_kb_citations=citations,
+                llm_synthesis_notes=None,
+            )
+
         if self.llm.is_live and not self.llm.tracker.budget_exhausted():
-            llm_rep = self._llm_generate_structured_report(top_meta.name, diff_entries, kb_chunks)
+            llm_rep = self._llm_generate_structured_report(diff_entries, kb_chunks)
             if llm_rep:
                 if llm_rep.get("primary_diagnosis"):
                     primary_dx = str(llm_rep["primary_diagnosis"]).strip()
@@ -928,7 +985,6 @@ class ClinicalWorldEngine:
                 if isinstance(llm_rep.get("primary_rationale"), list) and llm_rep["primary_rationale"]:
                     rationales = [str(x) for x in llm_rep["primary_rationale"] if str(x).strip()]
                 if isinstance(llm_rep.get("decision_tree"), list) and llm_rep["decision_tree"]:
-                    from cad_engine.models import DecisionBranch
                     parsed_tree = []
                     for idx, item in enumerate(llm_rep["decision_tree"], 1):
                         if not isinstance(item, dict):
@@ -976,7 +1032,6 @@ class ClinicalWorldEngine:
 
     def _llm_generate_structured_report(
         self,
-        top_dx_name: str,
         diffs: List[DifferentialEntry],
         kb_chunks: List[KBChunk],
     ) -> Optional[Dict[str, Any]]:
@@ -984,9 +1039,6 @@ class ClinicalWorldEngine:
             f"Turn {t.turn_index} [{t.action_kind}]: {t.question_english} (Reason: {t.clinical_objective})\nReply: {t.patient_reply}"
             for t in self.turns
         ) or "No dialogue turns recorded."
-        diff_summary = "\n".join(
-            f"- {d.condition_name}: {d.probability:.1%} ({d.status})" for d in diffs[:5]
-        )
         obs_summary = "\n".join(
             f"- {o.feature_label}: {o.polarity} (Turn {o.source_turn}, '{o.raw_excerpt}')"
             for o in self.observations.values()
@@ -999,7 +1051,9 @@ class ClinicalWorldEngine:
 
         sys_prompt = (
             "You are a board-certified Internal & Emergency Medicine Clinical Consultant. "
-            "Synthesize the complete, guideline-traceable diagnostic report from the interview dialogue, lab findings, and retrieved KB. "
+            "Synthesize the complete, guideline-traceable diagnostic report strictly from the patient's ACTUAL interview replies, lab findings, and retrieved KB. "
+            "CRITICAL EPISTEMIC RULE: If the patient's replies were gibberish, nonsensical, or provided insufficient clinical evidence to distinguish panic disorder from organic mimics, "
+            "set primary_diagnosis to 'Inconclusive — Insufficient Clinical Information', icd10_code to 'R69 (Deferred)', confidence to 0.0, and specify what history/ECG/labs must be obtained first. Never fabricate a definitive diagnosis.\n"
             "Output ONLY valid JSON with keys:\n"
             '  "primary_diagnosis": "<string>",\n'
             '  "icd10_code": "<string>",\n'
@@ -1011,8 +1065,7 @@ class ClinicalWorldEngine:
         )
         user_prompt = (
             f"PRESENTATION: {self.patient_presentation}\n\n"
-            f"INTERVIEW DIALOGUE & TESTS:\n{dialogue_str}\n\n"
-            f"ADVISORY POSTERIOR DIFFERENTIALS (leading={top_dx_name}):\n{diff_summary}\n\n"
+            f"INTERVIEW DIALOGUE & PATIENT REPLIES ({self.meaningful_clinical_replies} meaningful clinical replies out of {len(self.turns)} turns):\n{dialogue_str}\n\n"
             f"EXTRACTED OBSERVATIONS:\n{obs_summary}\n\n"
             f"FILTERED LAB NOISE:\n{noise_summary}\n\n"
             f"RETRIEVED GUIDELINES (KB):\n{kb_text}"

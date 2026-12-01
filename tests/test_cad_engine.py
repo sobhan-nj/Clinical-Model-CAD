@@ -182,14 +182,91 @@ class TestTraceableCADRebuild(unittest.TestCase):
             self.assertIsNone(eng_live.last_llm_error)
             self.assertIn("tingling", t1.question_english.lower())
 
-        # Now test 401 error surfacing
-        eng_err = ClinicalWorldEngine(llm_client=client, kb_retriever=self.kb)
+        # Now test 401 error surfacing (raises RuntimeError when require_live_llm=True; records last_llm_error otherwise)
+        eng_err = ClinicalWorldEngine(llm_client=client, kb_retriever=self.kb, require_live_llm=True)
         def fail_401(req, timeout=45):
             raise urllib.error.HTTPError(req.full_url, 401, "Invalid key", {}, None)
         with mock.patch("urllib.request.urlopen", side_effect=fail_401):
-            eng_err.get_next_action()
-            self.assertIsNotNone(eng_err.last_llm_error)
-            self.assertIn("401", eng_err.last_llm_error)
+            with self.assertRaises(RuntimeError) as ctx:
+                eng_err.get_next_action()
+            self.assertIn("401", str(ctx.exception))
+            self.assertIn("401", eng_err.last_llm_error or "")
+
+    def test_13_gibberish_inputs_never_fabricate_panic_diagnosis(self):
+        # 1) Even in offline fallback, 5x gibberish must return INCONCLUSIVE (0.0 confidence), NOT Panic Disorder
+        eng = ClinicalWorldEngine(llm_client=LLMClient(provider="fallback"), kb_retriever=self.kb)
+        for _ in range(5):
+            nxt = eng.get_next_action()
+            if nxt is None:
+                break
+            eng.submit_reply("sfoidsfijso")
+        rep = eng.generate_final_report()
+        self.assertEqual(rep.primary_condition_key, "INCONCLUSIVE")
+        self.assertEqual(rep.confidence, 0.0)
+        self.assertIn("Inconclusive", rep.primary_diagnosis)
+
+        # 2) Live LLM path: verifies prompt tells LLM to handle gibberish & never bias toward Panic
+        tracker = CostTracker(max_budget_usd=3.00)
+        client = LLMClient(provider="openrouter", model_name="anthropic/claude-3.5-haiku", api_key="sk-or-test", tracker=tracker)
+        eng_live = ClinicalWorldEngine(llm_client=client, kb_retriever=self.kb, require_live_llm=True)
+
+        class FakeResp:
+            def __init__(self, payload):
+                self._payload = payload
+            def read(self):
+                return json.dumps(self._payload).encode("utf-8")
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                pass
+
+        def gibberish_urlopen(req, timeout=45):
+            body = json.loads(req.data.decode("utf-8"))
+            sys_msg = body["messages"][0]["content"]
+            user_msg = body["messages"][-1]["content"]
+            if "autonomous Clinical Computer-Aided Diagnosis" in sys_msg:
+                self.assertNotIn("ADVISORY DIFFERENTIAL POSTERIORS", user_msg)
+                content = json.dumps({
+                    "action_kind": "QUESTION",
+                    "question_en": "Your previous reply ('sfoidsfijso') was unclear. Could you describe whether your heart races suddenly like a switch?",
+                    "reason": "Clarify uninformative reply and screen for PSVT vs panic.",
+                    "guideline_citation": "2015 ACC/AHA/HRS SVT Guideline",
+                })
+            elif "clinical NLP sensor" in sys_msg:
+                content = json.dumps({
+                    "is_meaningful_clinical_reply": False,
+                    "observations": [],
+                    "labs": {},
+                })
+            else:
+                self.assertNotIn("leading=", user_msg)
+                content = json.dumps({
+                    "primary_diagnosis": "Inconclusive — Insufficient Clinical Information",
+                    "icd10_code": "R69 (Deferred)",
+                    "confidence": 0.0,
+                    "primary_rationale": ["All patient replies were uninformative ('sfoidsfijso')."],
+                    "decision_tree": [{
+                        "step_title": "Repeat Clinical History & Baseline ECG",
+                        "action": "Obtain coherent history, orthostatic vitals, and 12-lead ECG.",
+                        "condition_if_positive": "If arrhythmia or red flags identified",
+                        "action_if_positive": "Manage per 2015 ACC/AHA SVT or ED protocol.",
+                        "condition_if_negative": "If coherent panic symptoms emerge with normal ECG",
+                        "action_if_negative": "Evaluate per DSM-5-TR.",
+                        "guideline_basis": "2017 ACC/AHA Syncope + DSM-5-TR",
+                    }],
+                    "unnecessary_actions_avoided": ["AVOIDED: Labeling Panic Disorder without valid history or mimic exclusion."],
+                    "clinical_synthesis": "Inconclusive due to non-clinical replies.",
+                })
+            return FakeResp({"choices": [{"message": {"content": content}}], "usage": {"prompt_tokens": 300, "completion_tokens": 80}})
+
+        with mock.patch("urllib.request.urlopen", side_effect=gibberish_urlopen):
+            for _ in range(5):
+                eng_live.get_next_action()
+                eng_live.submit_reply("sfoidsfijso")
+            self.assertEqual(eng_live.meaningful_clinical_replies, 0)
+            rep_live = eng_live.generate_final_report()
+            self.assertIn("Inconclusive", rep_live.primary_diagnosis)
+            self.assertEqual(rep_live.confidence, 0.0)
 
     def test_12_gemma_system_prompt_folding(self):
         tracker = CostTracker(max_budget_usd=3.00)
@@ -345,13 +422,29 @@ class TestTraceableCADRebuild(unittest.TestCase):
                 html = r.read().decode("utf-8")
                 self.assertIn("OpenRouter", html)
 
-            # Configure session
+            # Without API key, /question signals requires_api_key=True and /reply is blocked with 400
+            with opener.open("http://127.0.0.1:8097/question", timeout=5) as r:
+                q_nokey = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(q_nokey["requires_api_key"])
+
+            bad_nokey = urllib.request.Request(
+                "http://127.0.0.1:8097/reply",
+                data=json.dumps({"reply": "sfoidsfijso"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_nk:
+                opener.open(bad_nokey, timeout=5)
+            self.assertEqual(ctx_nk.exception.code, 400)
+
+            # Configure session in explicit offline test mode for endpoint test
             req_cfg = urllib.request.Request(
                 "http://127.0.0.1:8097/configure",
                 data=json.dumps({
                     "provider": "fallback",
                     "case_id": "CASE_1",
                     "budget_mode": "QUESTION_AND_LABS",
+                    "allow_offline_test": True,
                     "reset_cost": True,
                 }).encode("utf-8"),
                 headers={"Content-Type": "application/json"},
@@ -414,9 +507,20 @@ class TestTraceableCADRebuild(unittest.TestCase):
         env = os.environ.copy()
         env["PYTHONPATH"] = root_dir
         with tempfile.TemporaryDirectory() as tmpdir:
-            # Choice 4 (No-Key Fallback), Enter for Case 1, then clinical replies + inline labs
+            # 1) Without --offline-test and blank API key, CLI refuses to run fake offline mode
+            proc_nokey = subprocess.run(
+                [sys.executable, os.path.join(root_dir, "run.py")],
+                input="1\n\n",
+                text=True,
+                capture_output=True,
+                cwd=tmpdir,
+                env=env,
+                timeout=15,
+            )
+            self.assertNotEqual(proc_nokey.returncode, 0)
+
+            # 2) Explicit --offline-test flag runs full CLI flow and archives reports
             stdin_data = (
-                "4\n"
                 "\n"
                 "Gradual heartbeat, no headache, no drenching sweat.\n"
                 "Yes tingling around lips, peaked in 10 minutes, constant daytime worry.\n"
@@ -425,7 +529,7 @@ class TestTraceableCADRebuild(unittest.TestCase):
                 "No chest pain, no wheezing.\n"
             )
             proc = subprocess.run(
-                [sys.executable, os.path.join(root_dir, "run.py")],
+                [sys.executable, os.path.join(root_dir, "run.py"), "--offline-test"],
                 input=stdin_data,
                 text=True,
                 capture_output=True,

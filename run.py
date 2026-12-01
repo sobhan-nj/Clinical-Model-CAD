@@ -33,12 +33,16 @@ def load_env_file(path: str = ".env"):
                 os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
 
 
-def prompt_llm_client(tracker: CostTracker) -> LLMClient:
+def prompt_llm_client(tracker: CostTracker, allow_offline: bool = False) -> LLMClient:
     load_env_file()
     print("=" * 76)
     print("        TRACEABLE CLINICAL CAD ENGINE (OPENROUTER + CLINICAL KB RAG)")
     print("             Evaluator / Mock Patient: Amir Safavi")
     print("=" * 76)
+
+    if allow_offline:
+        print("\n[+] Running in explicit --offline-test mode (deterministic CI test mode).")
+        return LLMClient(provider="fallback", tracker=tracker)
 
     env_key = os.getenv("OPENROUTER_API_KEY") or os.getenv("LLM_API_KEY") or ""
     if env_key == "your_api_key_here":
@@ -48,38 +52,35 @@ def prompt_llm_client(tracker: CostTracker) -> LLMClient:
     print("  1) Claude 3.5 Haiku via OpenRouter (anthropic/claude-3.5-haiku) [Default]")
     print("  2) Gemma 4-31B / 2-27B via OpenRouter (google/gemma-4-31b-it)")
     print("  3) Claude 3.5 Haiku via Direct Anthropic API")
-    print("  4) No-Key Rule-Based Test Fallback (Deterministic only — NOT an LLM)")
 
-    choice = input("\nModel choice [1-4, default=1]: ").strip() or "1"
+    choice = input("\nModel choice [1-3, default=1]: ").strip() or "1"
 
     if choice == "1":
         if env_key:
             print("[+] Loaded OpenRouter API key from environment / .env")
         api_key = env_key or input("Enter OpenRouter API Key (sk-or-...): ").strip()
         if not api_key:
-            print("[!] No OpenRouter key provided -> falling back to No-Key Rule-Based Mode (Not LLM).")
-            return LLMClient(provider="fallback", tracker=tracker)
+            print("[!] Error: An OpenRouter API key is required to run the LLM CAD Engine.")
+            sys.exit(1)
         return LLMClient(provider="openrouter", model_name="anthropic/claude-3.5-haiku", api_key=api_key, tracker=tracker)
 
     if choice == "2":
+        if env_key:
+            print("[+] Loaded OpenRouter API key from environment / .env")
         api_key = env_key or input("Enter OpenRouter API Key (sk-or-...): ").strip()
         if not api_key:
-            print("[!] No OpenRouter key provided -> falling back to No-Key Rule-Based Mode (Not LLM).")
-            return LLMClient(provider="fallback", tracker=tracker)
+            print("[!] Error: An OpenRouter API key is required to run the LLM CAD Engine.")
+            sys.exit(1)
         model = input("Model slug [default=google/gemma-4-31b-it]: ").strip() or "google/gemma-4-31b-it"
         return LLMClient(provider="openrouter", model_name=model, api_key=api_key, tracker=tracker)
 
-    if choice == "3":
-        anth_key = os.getenv("ANTHROPIC_API_KEY") or env_key
-        if not anth_key:
-            anth_key = input("Enter Anthropic API Key (sk-ant-...): ").strip()
-        if not anth_key:
-            print("[!] No Anthropic key provided -> falling back to No-Key Rule-Based Mode (Not LLM).")
-            return LLMClient(provider="fallback", tracker=tracker)
-        return LLMClient(provider="anthropic", model_name="claude-3-5-haiku-20241022", api_key=anth_key, tracker=tracker)
-
-    print("\n[+] Running in No-Key Deterministic Rule-Based Fallback (Not an LLM).")
-    return LLMClient(provider="fallback", tracker=tracker)
+    anth_key = os.getenv("ANTHROPIC_API_KEY") or env_key
+    if not anth_key:
+        anth_key = input("Enter Anthropic API Key (sk-ant-...): ").strip()
+    if not anth_key:
+        print("[!] Error: An Anthropic API key is required to run Direct Anthropic mode.")
+        sys.exit(1)
+    return LLMClient(provider="anthropic", model_name="claude-3-5-haiku-20241022", api_key=anth_key, tracker=tracker)
 
 
 def prompt_case() -> tuple[str, Optional[str]]:
@@ -116,8 +117,9 @@ def prompt_lab_values() -> Dict[str, Any]:
 
 
 def run_cli():
+    allow_offline = "--offline-test" in sys.argv
     tracker = CostTracker(max_budget_usd=3.00)
-    client = prompt_llm_client(tracker)
+    client = prompt_llm_client(tracker, allow_offline=allow_offline)
     case_id, custom_text = prompt_case()
     budget_mode: BudgetMode = "ADAPTIVE_5"
     kb = KBRetriever()
@@ -128,27 +130,29 @@ def run_cli():
         budget_mode=budget_mode,
         llm_client=client,
         kb_retriever=kb,
+        require_live_llm=not allow_offline,
     )
 
     print("\n" + "=" * 76)
-    mode_label = client.model_name if client.is_live else "No-Key Rule-Based Fallback (Not LLM)"
+    mode_label = client.model_name if client.is_live else "Offline Test Mode"
     print(f"SESSION READY | Budget: Up to 5 Questions/Tests | Engine: {mode_label}")
     print(f"KB Chunks Indexed: {len(kb.chunks)} | Spending Cap: ${tracker.MAX_BUDGET_USD:.2f} USD")
     print(f"Presentation: {engine.patient_presentation}")
     print("=" * 76)
 
     while True:
-        next_turn = engine.get_next_action()
+        try:
+            next_turn = engine.get_next_action()
+        except RuntimeError as e:
+            print(f"\n[!] LLM API ERROR: {e}")
+            print("[!] Please verify your OpenRouter/Anthropic API key, credits, or network and try again.")
+            sys.exit(1)
         if next_turn is None:
             break
 
         top3 = sorted(engine.beliefs.items(), key=lambda x: x[1], reverse=True)[:3]
         top3_str = " | ".join(f"{k}: {v*100:.0f}%" for k, v in top3)
         cost = tracker.summary()
-
-        if engine.last_llm_error:
-            print(f"\n[!] LLM API WARNING: {engine.last_llm_error}")
-            print("[!] Check your API key / credits / network. Using fallback for this step.")
 
         print("\n" + "-" * 76)
         print(
@@ -178,7 +182,11 @@ def run_cli():
             else:
                 turn_rec = engine.submit_reply(reply)
         else:
-            reply = input("Patient (Amir) reply (or type 'labs' / 'final report'): ").strip()
+            while True:
+                reply = input("Patient (Amir) reply (or type 'labs' / 'final report'): ").strip()
+                if reply:
+                    break
+                print("[!] Please enter the patient's reply, type 'labs', or type 'final report'.")
             if reply.lower() in ("final report", "give diagnosis", "done", "stop"):
                 engine.concluded = True
                 break
@@ -186,9 +194,6 @@ def run_cli():
                 labs = prompt_lab_values()
                 turn_rec = engine.submit_labs(labs)
             else:
-                if not reply:
-                    reply = "Yes, tingling around lips and fingers, peaked in 10 minutes, gradual heartbeat."
-                    print(f"[Default sample reply used: {reply}]")
                 turn_rec = engine.submit_reply(reply)
 
         if turn_rec.extracted_observations:
